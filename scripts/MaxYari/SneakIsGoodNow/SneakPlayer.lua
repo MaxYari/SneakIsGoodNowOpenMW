@@ -213,31 +213,24 @@ local function detectionLogicTick(dt)
     if ps.isSneaking and nearbyCheckTimer >= nearbyCheckPeriod then
         nearbyCheckTimer = 0
         for _, actor in ipairs(nearby.actors) do
+            if actor ~= omwself.object then
+                if types.Actor.isDead(actor) then
+                    -- Don't add dead actors to observers, but mark them dead if ast exists
+                    local ast = getAstIfExists(actor)
+                    if ast then ast.isDead = true end
+                else
+                    local ast = getAst(actor)
 
-            if actor == omwself.object then goto continue end
+                    local distance = (I.MSS.getPosition() - actor.position):length()
+                    ast.distance = distance
+                    ast.isDead = false
 
-            local isDead = types.Actor.isDead(actor)
-
-            -- Don't add dead actors to observers, but mark them dead if ast exists
-            local ast = nil
-            if isDead then
-                ast = getAstIfExists(actor)
-                if ast then ast.isDead = true end
-                goto continue
+                    -- Add to observerActorStatuses if within detection range and not a friend
+                    if distance <= detection.detectionRange and not ast.isFriend then
+                        observerActorStatuses[actor.id] = ast
+                    end
+                end
             end
-
-            if not ast then ast = getAst(actor) end
-
-            local distance = (I.MSS.getPosition() - actor.position):length()
-            ast.distance = distance
-            ast.isDead = false
-
-            -- Add to observerActorStatuses if within detection range and not a friend
-            if distance <= detection.detectionRange and not ast.isFriend then
-                observerActorStatuses[actor.id] = ast
-            end
-
-            ::continue::
         end
     end
     
@@ -371,8 +364,6 @@ local function detectionLogicTick(dt)
         if (ast.marker == nil) and (ast.progress <= 0.0) and not (ps.isSneaking and ast.inLOS) then
             observerActorStatuses[actorId] = nil
         end
-
-        ::continue::
     end
 
     eye.update(dt, ps.isSneaking and eyeSettings.ShowEye, topProgress, topAggressive)
