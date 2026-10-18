@@ -390,6 +390,10 @@ function DetectionMarker:disappear(wasSuccessful, autoDestroy)
     return "disappear"
 end
 
+function DetectionMarker:isDisappearing()
+    return self.tweeners["disappear"] ~= nil
+end
+
 function DetectionMarker:destroy()
     self.element:destroy()
     self.arrow:destroy()

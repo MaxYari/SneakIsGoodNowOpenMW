@@ -52,6 +52,10 @@ local successRollsBeforeDrain = 3   -- passed rolls in a row before the meter st
 local inSightDrainRate = 0.10       -- per second, while in sight after successRollsBeforeDrain passed rolls
 local outOfSightDrainRate = 0.25    -- per second, while out of sight
 
+-- Trying to sneak again while fully detected fails at once. The markers of whoever stopped it stay up this long,
+-- wherever they are, to show who it was
+local blockedSneakMarkerHold = 0.5
+
 -- "ps" stands for "Player State"
 local ps = {
     isSneaking = false,
@@ -73,6 +77,7 @@ local lastCell = nil
 
 local nearbyCheckTimer = 0
 local nearbyCheckPeriod = 0.2
+local nearbyScanId = 0 -- counts nearby scans, an actor's status keeps the last one that found it (seenInScan)
 
 local effectsCheckPeriod = 0.2
 
@@ -98,7 +103,8 @@ local function getAst(actor)
             cell = actor.cell,
             distance = 250,
             progress = 0.0,
-            successRolls = 0
+            successRolls = 0,
+            seenInScan = nearbyScanId
         }
 
         persistantActorStatuses[actor.id] = ast
@@ -191,7 +197,7 @@ end)
 
 -- Main logic starts here -----------------------------------------------
 -------------------------------------------------------------------------
-local function detectionLogicTick(dt)
+local function detectionLogicTick(dt, sneakStarted)
     -- Fetching cell changes and removing actors from other cells
     local cell = I.MSS.getCell()
     if not lastCell or (lastCell ~= cell and not (lastCell.isExterior and cell.isExterior)) then
@@ -212,14 +218,19 @@ local function detectionLogicTick(dt)
     nearbyCheckTimer = nearbyCheckTimer + dt
     if ps.isSneaking and nearbyCheckTimer >= nearbyCheckPeriod then
         nearbyCheckTimer = 0
+        nearbyScanId = nearbyScanId + 1
         for _, actor in ipairs(nearby.actors) do
             if actor ~= omwself.object then
                 if types.Actor.isDead(actor) then
                     -- Don't add dead actors to observers, but mark them dead if ast exists
                     local ast = getAstIfExists(actor)
-                    if ast then ast.isDead = true end
+                    if ast then
+                        ast.isDead = true
+                        ast.seenInScan = nearbyScanId
+                    end
                 else
                     local ast = getAst(actor)
+                    ast.seenInScan = nearbyScanId
 
                     local distance = (I.MSS.getPosition() - actor.position):length()
                     ast.distance = distance
@@ -240,31 +251,43 @@ local function detectionLogicTick(dt)
     -- The most alert observer, shown by the animated eye
     local topProgress, topAggressive = 0, true
     for actorId, ast in pairs(observerActorStatuses) do
-        -- LOS check for all observer actors (regardless of detection range)
-        if ast.losChecker == nil then
-            ast.losChecker = gutils.cachedFunction(detection.LOS, losCheckPeriod, math.random() * losCheckPeriod)
-        end
+        -- Friends stop observing, and so does an actor the last nearby scan didn't find: it left the scene without
+        -- dying (a summon vanishing, an NPC disabled by a script, a cell left behind) and only its last state is left.
+        -- Neither is checked any more, their marker fades out and they're dropped at the end
+        local leftScene = ast.seenInScan < nearbyScanId
+        local ignored = ast.isFriend or leftScene
 
-        -- Sneak check for all observers (reuses inLOS from above)
-        if ast.sneakChecker == nil then
-            ast.sneakChecker = gutils.cachedFunction(detection.sneakCheck, sneakCheckPeriod, math.random() * sneakCheckPeriod)
-        end
-        if ast.followTargetsChecker == nil then
-            ast.followTargetsChecker = gutils.cachedFunction(getFollowTargets, followTargetsCheckPeriod, math.random() * followTargetsCheckPeriod)
-        end
-
-        ast.inLOS = ast.losChecker(omwself.object, ast.actor)
-        local isNotDetected, newSneakChance, rollState = ast.sneakChecker(ast, ps, extraMods)
-        ast.followTargetsChecker(ast.actor)
-
-        ast.noticing = not isNotDetected
-        if newSneakChance ~= nil then ast.sneakChance = newSneakChance end
-        
-        if ast.fightingPlayer then
-            ast.isAggressive = true
+        local isNotDetected, newSneakChance, rollState
+        if ignored then
+            ast.inLOS = false
+            ast.noticing = false
         else
-            ast.isAggressive = aggression.isAggressive(ast, omwself.object)
-        end        
+            -- LOS check for all observer actors (regardless of detection range)
+            if ast.losChecker == nil then
+                ast.losChecker = gutils.cachedFunction(detection.LOS, losCheckPeriod, math.random() * losCheckPeriod)
+            end
+
+            -- Sneak check for all observers (reuses inLOS from above)
+            if ast.sneakChecker == nil then
+                ast.sneakChecker = gutils.cachedFunction(detection.sneakCheck, sneakCheckPeriod, math.random() * sneakCheckPeriod)
+            end
+            if ast.followTargetsChecker == nil then
+                ast.followTargetsChecker = gutils.cachedFunction(getFollowTargets, followTargetsCheckPeriod, math.random() * followTargetsCheckPeriod)
+            end
+
+            ast.inLOS = ast.losChecker(omwself.object, ast.actor)
+            isNotDetected, newSneakChance, rollState = ast.sneakChecker(ast, ps, extraMods)
+            ast.followTargetsChecker(ast.actor)
+
+            ast.noticing = not isNotDetected
+            if newSneakChance ~= nil then ast.sneakChance = newSneakChance end
+
+            if ast.fightingPlayer then
+                ast.isAggressive = true
+            else
+                ast.isAggressive = aggression.isAggressive(ast, omwself.object)
+            end
+        end
 
         -- Manage detection progress ----
         ---------------------------------
@@ -279,7 +302,7 @@ local function detectionLogicTick(dt)
         -- Handle knocked out actors (Gothic Style Knockout, Devilish Sleep Spell): they can't see or fight.
         -- A knockout blow also makes an actor fight the player, and its fatigue drop lands a frame after the
         -- hit report, so the fatigue of an actor fighting the player is read on every tick
-        if ast.actor:isValid() then
+        if not ignored and ast.actor:isValid() then
             if now >= (ast.nextKnockoutCheck or 0) then
                 ast.isKnockedOut = isActorKnockedOut(ast.actor)
                 ast.nextKnockoutCheck = now + knockoutCheckPeriod
@@ -288,8 +311,8 @@ local function detectionLogicTick(dt)
             end
         end
 
-        -- Handle dead/invalid actors
-        if ast.isDead or ast.isKnockedOut or not ast.actor:isValid() then
+        -- Handle dead/invalid and ignored actors
+        if ignored or ast.isDead or ast.isKnockedOut or not ast.actor:isValid() then
             ast.noticing = false
             ast.progress = 0.0
             ast.successRolls = 0
@@ -315,6 +338,10 @@ local function detectionLogicTick(dt)
         if ast.progress >= 1.0 then
             if ast.isAggressive then
                 omwself.controls.sneak = false  -- Break sneak when fully detected
+                -- Already fully detected when the sneak started: hold the marker up to show who stopped it
+                if sneakStarted then
+                    ast.markerHoldUntil = now + blockedSneakMarkerHold
+                end
             else
                 ps.detectedByNonAggro = true
             end
@@ -331,10 +358,17 @@ local function detectionLogicTick(dt)
 
         -- Manage ui markers ------------------
         ---------------------------------------
-        -- Show markers only when sneaking and detection progress is happening
-        local shouldShowMarker = uiSettings.ShowMarkers and ps.isSneaking and not ast.isDead and not ast.isKnockedOut
-            and ast.inLOS
+        -- Show markers only when sneaking and detection progress is happening, or for a moment after the actor stopped a
+        -- new sneak attempt, wherever it is. Not before it's known whether the actor is a friend
+        local isHeld = not ignored and now < (ast.markerHoldUntil or 0)
+        local shouldShowMarker = uiSettings.ShowMarkers and not ast.isDead and not ast.isKnockedOut
+            and ast.followTargets ~= nil and (isHeld or (ps.isSneaking and ast.inLOS))
         if shouldShowMarker then
+            -- A marker still fading out from the broken sneak is replaced when a hold brings it back
+            if ast.marker and isHeld and ast.marker:isDisappearing() then
+                ast.marker:destroy()
+                ast.marker = nil
+            end
             -- If marker doesnt exist but should - make it
             if not ast.marker then ast.marker = DetectionMarker:new() end
         elseif ast.marker then
@@ -350,7 +384,9 @@ local function detectionLogicTick(dt)
         if ast.marker then
             -- Update the marker's progress and position
             ast.marker:setProgress(ast.progress)
-            ast.marker:setWorldPos(posAboveActor(ast.actor))
+            -- An actor that left the scene keeps its marker where it was last seen while the marker fades
+            if not leftScene then ast.markerWorldPos = posAboveActor(ast.actor) end
+            ast.marker:setWorldPos(ast.markerWorldPos)
             ast.marker:setAggressive(ast.isAggressive)
         end
 
@@ -363,6 +399,8 @@ local function detectionLogicTick(dt)
         ----------------------------------------------------------------------------
         if (ast.marker == nil) and (ast.progress <= 0.0) and not (ps.isSneaking and ast.inLOS) then
             observerActorStatuses[actorId] = nil
+            -- An actor that left the scene is forgotten, it gets a new status if it comes back
+            if leftScene then persistantActorStatuses[actorId] = nil end
         end
     end
 
@@ -379,6 +417,7 @@ local function onUpdate(dt)
 
     -- Fetching locomotion statuses
     ps.isMoving = selfActor:getCurrentSpeed() > 0 or not selfActor:isOnGround()
+    local wasSneaking = ps.isSneaking
     ps.isSneaking = omwself.controls.sneak
     tutorial.update(dt, ps.isSneaking)
 
@@ -388,7 +427,7 @@ local function onUpdate(dt)
     ps.isInvisible = invisibility ~= nil and invisibility > 0
     ps.chameleon = I.MSS.getActiveEffect(core.magic.EFFECT_TYPE.Chameleon, effectsCheckPeriod) or 0
 
-    detectionLogicTick(dt)
+    detectionLogicTick(dt, ps.isSneaking and not wasSneaking)
 
     -- Weapon skill modifier: only runs while sneaking or when cleaning up a leftover modifier
     if ps.isSneaking or modifiedSkill then
@@ -448,9 +487,6 @@ local function onCombatTargetsChanged(e)
         observerActorStatuses[e.actor.id] = ast
     else
         ast.fightingPlayer = false
-        if ast.isFriend then
-            observerActorStatuses[e.actor.id] = nil
-        end
     end
 end
 
@@ -460,10 +496,8 @@ local function onGetFollowTargets(e)
 
     local ast = getAst(e.actor)
     ast.followTargets = e.targets
+    -- A friend that is an observer is dropped by detectionLogicTick, which also fades out its marker
     ast.isFriend = isFriend(ast)
-    if ast.isFriend then
-        observerActorStatuses[e.actor.id] = nil
-    end
     -- gutils.print(e.actor.recordId, "Is a friend",ast.isFriend, 1)
 end
 
